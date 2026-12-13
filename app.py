@@ -217,7 +217,7 @@ elif page == "Match Explorer":
         with f1: query = st.text_input("Search match / wrestler / event",placeholder="e.g. Giulia, FUSION EP 5, Dogs…")
         with f2:
             types = sorted(df.match_type.dropna().astype(str).unique()) if "match_type" in df else []
-            chosen_type = st.selectbox("Match type",["All types"]+types)
+            chosen_type = st.selectbox("Match type",["All types","One on one"]+types)
         with f3:
             shows = sorted(df.side.dropna().astype(str).unique()) if "side" in df else []
             chosen_show = st.selectbox("Show",["All shows"]+shows)
@@ -258,7 +258,11 @@ elif page == "Match Explorer":
                 text_blob = re.sub(r"[^a-z0-9]+", " ", " ".join(bits).casefold())
                 keep.append(bool(query_terms) and all(term in text_blob for term in query_terms))
             df = df.loc[pd.Series(keep, index=df.index)]
-        if chosen_type != "All types" and "match_type" in df: df = df[df.match_type.astype(str)==chosen_type]
+        if chosen_type == "One on one":
+            card = df.match_card.fillna("").astype(str).str.upper()
+            team = df.match_type.fillna("").astype(str).str.upper().str.contains(r"TAG|TRIOS|\bMAN\b|TORNADO|THREAT|\bWAY\b")
+            df = df[(card.str.count(r"\bVS\b") == 1) & ~card.str.contains("&", regex=False) & ~team]
+        elif chosen_type != "All types" and "match_type" in df: df = df[df.match_type.astype(str)==chosen_type]
         if chosen_show != "All shows" and "side" in df: df = df[df.side.astype(str)==chosen_show]
         if chosen_event != "All events" and "event" in df: df = df[df.event.astype(str)==chosen_event]
         if flagged_only and "review_required" in df: df = df[df.review_required.fillna(0).astype(str).isin(["1","True","true"])]
