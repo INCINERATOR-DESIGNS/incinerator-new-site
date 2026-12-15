@@ -27,9 +27,8 @@ WORKING_DATABASE = next(
     None,
 )
 
-LOGO_PATH = BASE_DIR / "incinerator.jpg"
+LOGO_PATH = next((f for f in BASE_DIR.iterdir() if f.name.lower() == "incinerator.jpg"), BASE_DIR / "incinerator.jpg")
 IMPORT_ENABLED = os.environ.get("INCINERATOR_ENABLE_IMPORTER", "0") == "1"
-CACHE_BUSTER = "v2.0" # Increment this number to force a hard refresh
 
 st.set_page_config(page_title="INCINERATOR | CEW Database", page_icon="🔥", layout="wide", initial_sidebar_state="expanded")
 
@@ -76,8 +75,11 @@ div[data-testid="stRadio"] {display: none !important;}
 </style>
 """, unsafe_allow_html=True)
 
-@st.cache_data(hash_funcs={pd.DataFrame: lambda x: CACHE_BUSTER}, show_spinner="Connecting to the CEW archive…")
-def load_tables(db_path: str):
+def db_stamp(path: Path) -> float:
+    return path.stat().st_mtime if path.exists() else 0.0
+
+@st.cache_data(show_spinner="Connecting to the CEW archive…")
+def load_tables(db_path: str, stamp: float = 0.0):
     path = Path(db_path)
     if not path.exists(): return {}
     uri = path.as_uri() + "?mode=ro"
@@ -118,7 +120,7 @@ def match_card(r):
     result_text = clean(r.get("result", r.get("wrestler_result")), "RESULT NOT RECORDED")
     
     st.markdown(f'<div class="match-card"><div class="match-meta"><span>{meta}</span><span class="match-type">{esc(clean(r.get("match_type"), "MATCH"))}</span></div><div class="matchup">{esc(matchup_text)}</div><div class="match-bottom"><span>RESULT · <span class="winner">{esc(result_text)}</span></span><span class="rating" style="color:{color}">{rating_text}</span><span>{" · ".join(details)}</span>{review}</div></div>', unsafe_allow_html=True)
-try: tables = load_tables(str(DATABASE))
+try: tables = load_tables(str(DATABASE), db_stamp(DATABASE))
 except Exception as e:
     st.error("The database could not be read."); st.exception(e); st.stop()
 if not tables: st.error(f"No database tables found at {DATABASE}."); st.stop()
@@ -130,6 +132,18 @@ if not wrestlers.empty and "id" in wrestlers and "canonical_name" in wrestlers:
     wrestler_name_by_id = {str(r["id"]): clean(r["canonical_name"], "Unknown wrestler") for _, r in wrestlers.iterrows()}
 else:
     wrestler_name_by_id = {}
+_latest = pd.to_datetime(matches["event_date"], errors="coerce").max() if "event_date" in matches else pd.NaT
+LATEST_DATE = _latest if pd.notna(_latest) else pd.Timestamp.today().normalize()
+
+def reign_days(r):
+    """Days held: stored value if present, else computed from won/lost dates (or the latest event date if still active)."""
+    dh = pd.to_numeric(r.get("days_held"), errors="coerce")
+    if pd.notna(dh) and dh > 0: return str(int(dh))
+    won = pd.to_datetime(r.get("won_date"), errors="coerce")
+    end = pd.to_datetime(r.get("lost_date"), errors="coerce") if clean(r.get("lost_date")) else LATEST_DATE
+    if pd.isna(won) or pd.isna(end): return "0"
+    return str(max((end - won).days, 0))
+
 def group_members(member_df, group_id, group_key):
     if member_df.empty or group_key not in member_df.columns or "wrestler_id" not in member_df.columns: return []
     rows = member_df[member_df[group_key].astype(str) == str(group_id)]
@@ -148,7 +162,7 @@ if "navigation_page" not in st.session_state:
 
 with st.sidebar:
     if LOGO_PATH.exists():
-        st.image(str(LOGO_PATH), use_container_width=True)
+        st.image(str(LOGO_PATH), width="stretch")
     else:
         st.markdown('<div class="eyebrow">CEW DATABASE</div><div style="font-family:Barlow Condensed;font-size:2rem;font-weight:800;margin:2px 0 4px">🔥 INCINERATOR</div>', unsafe_allow_html=True)
     
@@ -163,7 +177,7 @@ with st.sidebar:
         if st.session_state["navigation_page"] == p:
             st.markdown(f'**{button_label}**', unsafe_allow_html=True)
         else:
-            if st.button(button_label, key=f"nav_btn_{p}", use_container_width=True):
+            if st.button(button_label, key=f"nav_btn_{p}", width="stretch"):
                 st.session_state["navigation_page"] = p
                 st.rerun()
     st.markdown('</div>', unsafe_allow_html=True)
@@ -193,17 +207,17 @@ if page == "Dashboard":
     x,y,z = st.columns(3)
     with x:
         st.markdown("**MATCH EXPLORER**\n\nSearch results by wrestler, event, finish or match type.")
-        if st.button("Explore matches",use_container_width=True,key="dash_to_explorer"):
+        if st.button("Explore matches",width="stretch",key="dash_to_explorer"):
             st.session_state["navigation_page"] = "Match Explorer"
             st.rerun()
     with y:
         st.markdown("**WRESTLER DIRECTORY**\n\nBrowse career records and connected match history.")
-        if st.button("Browse wrestlers",use_container_width=True,key="dash_to_directory"):
+        if st.button("Browse wrestlers",width="stretch",key="dash_to_directory"):
             st.session_state["navigation_page"] = "Wrestler Directory"
             st.rerun()
     with z:
         st.markdown("**DATA REVIEW**\n\nIdentify records flagged for a closer look.")
-        if st.button("Review flagged data",use_container_width=True,key="dash_to_review"):
+        if st.button("Review flagged data",width="stretch",key="dash_to_review"):
             st.session_state["navigation_page"] = "Data Review"
             st.rerun()
 
@@ -366,10 +380,7 @@ elif page == "Championships":
                 won_date = datefmt(reign.get("won_date"))
                 
                 # Calculate dynamically if active
-                if clean(reign.get("days_held")) == "0" or pd.isna(reign.get("days_held")):
-                    days_held = str((pd.to_datetime("2027-07-25") - pd.to_datetime(reign.get("won_date"))).days)
-                else:
-                    days_held = clean(reign.get("days_held"), "0")
+                days_held = reign_days(reign)
                 
                 # --- HYBRID DISPLAY LOGIC ---
                 champ_name = wrestler_name_by_id.get(str(current_champ_id), "Unknown Champion")
@@ -426,7 +437,7 @@ elif page == "Championships":
                         r_status = clean(r.get("status"), "Ended")
                         r_won = datefmt(r.get("won_date"))
                         r_lost = datefmt(r.get("lost_date")) if clean(r.get("lost_date")) else "Current"
-                        r_days = clean(r.get("days_held"), "0")
+                        r_days = reign_days(r)
                         
                         st.markdown(f"**{esc(r_champ)}** ({r_won} - {r_lost}) — {r_days} Days — *{esc(r_status)}*")
                         
@@ -439,14 +450,6 @@ elif page == "Championships":
                                 if "opponent_name" in hd and not pd.isna(hd.get("opponent_name")):
                                     h_opp_name = clean(hd.get("opponent_name"))
                                 
-                                st.caption(f"🛡️ Defended vs. {esc(h_opp_name)} at {clean(hd.get('event_name'))} — ⭐ {clean(hd.get('star_rating'))}")
-                        
-                        # SHOW DEFENSES IN HISTORY TOO
-                        hist_defenses = defenses[defenses["reign_id"] == r.get("id")]
-                        if not hist_defenses.empty:
-                            for _, hd in hist_defenses.iterrows():
-                                h_opp_id = hd.get("opponent_id")
-                                h_opp_name = wrestler_name_by_id.get(str(h_opp_id), "Unknown Opponent")
                                 st.caption(f"🛡️ Defended vs. {esc(h_opp_name)} at {clean(hd.get('event_name'))} — ⭐ {clean(hd.get('star_rating'))}")
             
             st.divider()
@@ -563,7 +566,24 @@ elif page == "Data Review":
             match_card(r)
             if clean(r.get("review_reason")): st.caption(f"Review note: {clean(r.get('review_reason'))}")
     else: st.success("No matches are currently flagged through the match-level review field.")
-    if not audit.empty: st.markdown("### Participant audit log"); st.dataframe(audit,use_container_width=True,hide_index=True)
+    if not audit.empty: st.markdown("### Participant audit log"); st.dataframe(audit,width="stretch",hide_index=True)
+    st.markdown("### Automatic data-health checks")
+    st.caption("Computed live from the database. These are read-only reports; nothing is auto-corrected.")
+    parts = table(tables, "match_participants"); checks = {}
+    if not matches.empty:
+        has_parts = not parts.empty and "match_id" in parts
+        checks["Matches with no linked wrestlers"] = matches[~matches["id"].isin(parts["match_id"])] if has_parts else matches.iloc[0:0]
+        dupe_cols = [c for c in ["event", "event_date", "match_card"] if c in matches]
+        if len(dupe_cols) == 3: checks["Possible duplicate matches (same event, date and card)"] = matches[matches.duplicated(dupe_cols, keep=False)].sort_values(dupe_cols)
+        if "rating" in matches: checks["Matches with no rating"] = matches[matches["rating"].isna()]
+        if "finish" in matches: checks["Matches with no finish recorded"] = matches[matches["finish"].fillna("").astype(str).str.strip() == ""]
+        if has_parts: checks["Participant rows pointing at missing matches"] = parts[~parts["match_id"].isin(matches["id"])]
+    for label, frame in checks.items():
+        with st.expander(f"{label} · {len(frame)}"):
+            if frame.empty: st.success("None found.")
+            else:
+                shown = [c for c in ["id", "match_id", "match_number", "event", "event_date", "match_card", "source_label"] if c in frame]
+                st.dataframe(frame[shown], hide_index=True)
 
 elif page == "Match Importer":
     st.markdown("## 🔥 Match Importer")
@@ -586,7 +606,7 @@ elif page == "Match Importer":
         st.stop()
 
     # Importer data must come from the same working database that will be written.
-    import_tables = load_tables(str(WORKING_DATABASE))
+    import_tables = load_tables(str(WORKING_DATABASE), db_stamp(WORKING_DATABASE))
     import_wrestlers = table(import_tables, "wrestlers")
     import_matches = table(import_tables, "matches")
     import_audit = table(import_tables, "participant_audit")
@@ -613,7 +633,7 @@ elif page == "Match Importer":
             with c1:
                 event = st.text_input("FUSION EP / Event *", placeholder="FUSION EP 31")
             with c2:
-                event_date = st.text_input("Date", placeholder="27 JUN 2027")
+                event_date = st.date_input("Date", value=LATEST_DATE.date())
             with c3:
                 crowd = st.text_input("Crowd")
             with c4:
@@ -621,13 +641,11 @@ elif page == "Match Importer":
 
             c1, c2, c3 = st.columns(3)
             with c1:
-                side = st.selectbox("Show category", ["FUSION", "PPV", "Other"])
+                side = st.selectbox("Show category", ["FUSION", "PPV", "HOG"])
             with c2:
-                match_type = st.selectbox(
-                    "Match type",
-                    ["Single", "Tag Team", "6 Woman Tag Team Match", "Triple Threat",
-                     "Fatal 4-Way", "Battle Royal", "Segment", "Other"]
-                )
+                existing_types = sorted(import_matches["match_type"].dropna().astype(str).unique()) if "match_type" in import_matches else []
+                type_options = existing_types + (["SEGMENT"] if "SEGMENT" not in existing_types else [])
+                match_type = st.selectbox("Match type", type_options, index=type_options.index("SINGLE") if "SINGLE" in type_options else 0)
             with c3:
                 commentary = st.selectbox(
                     "Commentary team",
@@ -664,7 +682,7 @@ elif page == "Match Importer":
             )
             rating_text = st.text_input("Star rating (leave blank for unrated)", placeholder="4.25 or 5.25")
             confirm = st.checkbox("I checked the event and participant names, and this match is not already in the database.")
-            add_to_queue = st.form_submit_button("ADD MATCH TO PENDING QUEUE", use_container_width=True)
+            add_to_queue = st.form_submit_button("ADD MATCH TO PENDING QUEUE", width="stretch")
 
         if add_to_queue:
             errors = []
@@ -674,9 +692,14 @@ elif page == "Match Importer":
                 errors.append("Match card / segment description is required.")
             if not confirm:
                 errors.append("Confirm the duplicate/name check before adding this match.")
+            if event.strip() and card.strip():
+                key = (event.strip().upper(), card.strip().upper())
+                saved_keys = {(str(r.get("event", "")).upper(), str(r.get("match_card", "")).upper()) for _, r in import_matches.iterrows()} if not import_matches.empty else set()
+                if key in saved_keys or any((q["event"], q["match_card"]) == key for q in pending):
+                    errors.append("This event + match card already exists in the database or the pending queue.")
             if set(side_a) & set(side_b):
                 errors.append("A wrestler cannot be on both sides.")
-            if match_type != "Segment" and outcome not in {"Segment / no wrestler result", "Needs review / unknown"} and (not side_a or not side_b):
+            if match_type != "SEGMENT" and outcome not in {"Segment / no wrestler result", "Needs review / unknown"} and (not side_a or not side_b):
                 errors.append("Choose participants for both sides before recording a match outcome.")
             try:
                 rating = float(rating_text) if rating_text.strip() else None
@@ -691,10 +714,10 @@ elif page == "Match Importer":
                     st.error(error)
             else:
                 pending.append({
-                    "event": event.strip(), "event_date": event_date.strip(),
+                    "event": event.strip().upper(), "event_date": event_date.isoformat() if event_date else "",
                     "crowd": crowd.strip(), "venue": venue.strip(), "side": side,
                     "match_type": match_type, "commentary": commentary,
-                    "match_card": card.strip(), "result": result.strip(), "finish": finish.strip(),
+                    "match_card": card.strip().upper(), "result": result.strip(), "finish": finish.strip(),
                     "match_time": match_time.strip(), "note": note.strip(),
                     "side_a": list(side_a), "side_b": list(side_b), "outcome": outcome,
                     "rating": rating
@@ -719,7 +742,7 @@ elif page == "Match Importer":
 
             st.warning("Confirming imports all queued matches together. If any insert fails, the entire database transaction is rolled back.")
             confirm_batch = st.checkbox("I reviewed every queued match and checked that none are duplicates.", key="confirm_incinerator_batch")
-            if st.button("CONFIRM IMPORT — SAVE ENTIRE BATCH", type="primary", use_container_width=True):
+            if st.button("CONFIRM IMPORT — SAVE ENTIRE BATCH", type="primary", width="stretch"):
                 if not confirm_batch:
                     st.error("Please confirm that you reviewed the entire batch.")
                 else:
@@ -759,7 +782,7 @@ elif page == "Match Importer":
                                 outcome = item["outcome"]
                                 review_reason = (
                                     "Batch importer: participant/result review required"
-                                    if outcome in {"Needs review / unknown", "Segment / no wrestler result"} or item["match_type"] == "Segment"
+                                    if outcome in {"Needs review / unknown", "Segment / no wrestler result"} or item["match_type"] == "SEGMENT"
                                     else "Batch importer: verify before statistics refresh"
                                 )
                                 cur = conn.execute(
