@@ -27,7 +27,10 @@ def load_data():
     if not DB_PATH.exists():
         return pd.DataFrame()
     with sqlite3.connect(DB_PATH) as conn:
-        return pd.read_sql_query("SELECT * FROM wrestlers", conn)
+        data = pd.read_sql_query("SELECT * FROM wrestlers", conn)
+    for col in ("status", "gender"):
+        if col in data: data[col] = data[col].astype("string").str.strip().str.upper()
+    return data
 
 df = load_data()
 st.markdown("<h1 style='text-align:center; font-size: 3.5rem;'>🔥 CEW ROSTER</h1>", unsafe_allow_html=True)
@@ -52,7 +55,7 @@ else:
                     with cols[j]:
                         # Image logic
                         if img_url and img_url != "nan" and img_url.strip():
-                            st.image(img_url, use_container_width=True)
+                            st.image(img_url, width="stretch")
                         else:
                             st.markdown(f'<div style="background:#1f2229; height:250px; border-radius:8px; border-bottom:3px solid #f04444; display:flex; align-items:center; justify-content:center; font-size:2rem; color:#4a4f5c;">🔥</div>', unsafe_allow_html=True)
                         
@@ -96,6 +99,13 @@ else:
                 display_grid(women_df)
             else:
                 st.info("No women currently signed.")
+
+            # Signed wrestlers with no gender recorded would otherwise vanish from the page
+            other_df = signed_df[~signed_df["gender"].isin(["MEN", "WOMEN"])]
+            if not other_df.empty:
+                st.divider()
+                st.markdown("### ⭐ MORE SIGNED TALENT")
+                display_grid(other_df)
 
     # --- TAB 2: ALUMNI ---
     with tab_alumni:
