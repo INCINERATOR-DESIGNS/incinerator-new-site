@@ -135,14 +135,38 @@ else:
 _latest = pd.to_datetime(matches["event_date"], errors="coerce").max() if "event_date" in matches else pd.NaT
 LATEST_DATE = _latest if pd.notna(_latest) else pd.Timestamp.today().normalize()
 
-def reign_days(r):
-    """Days held: stored value if present, else computed from won/lost dates (or the latest event date if still active)."""
-    dh = pd.to_numeric(r.get("days_held"), errors="coerce")
-    if pd.notna(dh) and dh > 0: return str(int(dh))
-    won = pd.to_datetime(r.get("won_date"), errors="coerce")
-    end = pd.to_datetime(r.get("lost_date"), errors="coerce") if clean(r.get("lost_date")) else LATEST_DATE
-    if pd.isna(won) or pd.isna(end): return "0"
-    return str(max((end - won).days, 0))
+title_reigns_df, title_defenses_df = table(tables, "title_reigns"), table(tables, "title_defenses")
+
+def title_groups(title_id):
+    """One entry per reign. Team reigns (one DB row per wrestler) are merged by title + won date.
+    A reign with no lost date ends when the next reign begins; the newest reign with no end is the current one.
+    Days are always computed from dates (the stored days_held column is only used for the data-health check)."""
+    if title_reigns_df.empty: return []
+    rows = title_reigns_df[title_reigns_df["championship_id"].astype(str) == str(title_id)].copy()
+    rows["_won"] = pd.to_datetime(rows["won_date"], errors="coerce")
+    rows = rows.dropna(subset=["_won"]).sort_values(["_won", "id"])
+    groups = []
+    for won, g in rows.groupby("_won", sort=True):
+        lost_all = pd.to_datetime(g["lost_date"], errors="coerce")
+        lost = lost_all.max() if lost_all.notna().all() else pd.NaT  # ended only if EVERY row in the reign has ended
+        stored = pd.to_numeric(g["days_held"], errors="coerce").dropna()
+        groups.append({"won": won, "event": clean(g["won_event"].iloc[0], "Unknown event"),
+                       "ids": [str(i) for i in dict.fromkeys(g["champion_id"].tolist())], "row_ids": g["id"].tolist(),
+                       "lost": lost, "lost_event": clean(g["lost_event"].dropna().iloc[0]) if g["lost_event"].notna().any() else "",
+                       "stored_days": int(stored.max()) if len(stored) else 0, "inferred": False})
+    for i, gp in enumerate(groups):
+        if pd.isna(gp["lost"]) and i + 1 < len(groups):
+            gp["lost"], gp["inferred"] = groups[i + 1]["won"], True
+        gp["current"] = pd.isna(gp["lost"])
+        gp["days"] = max(((LATEST_DATE if gp["current"] else gp["lost"]) - gp["won"]).days, 0)
+    return groups
+
+def title_defenses_for(group):
+    if title_defenses_df.empty: return title_defenses_df
+    d = title_defenses_df[title_defenses_df["reign_id"].isin(group["row_ids"])].copy()
+    keys = [c for c in ["opponent_id", "event_name", "event_date"] if c in d]
+    if keys: d = d.drop_duplicates(subset=keys)
+    return d.sort_values("event_date", na_position="last") if "event_date" in d else d
 
 def group_members(member_df, group_id, group_key):
     if member_df.empty or group_key not in member_df.columns or "wrestler_id" not in member_df.columns: return []
@@ -351,108 +375,81 @@ elif page == "Events & FUSION":
         else: st.info("The event fields required to group episodes are not available.")
 elif page == "Championships":
     st.markdown("## 🏆 CEW Championships")
-    st.caption("The gold standard of Continental Elite Wrestling.")    
+    st.caption(f"Current champions and full title histories, up to {datefmt(LATEST_DATE)}.")
     champs = table(tables, "Championships")
-    reigns = table(tables, "title_reigns")
-    
-    # FIXED TYPO: Changed title_defenses to title_defences
-    defenses = table(tables, "title_defenses")
-    title_history_opponents = table(tables, "wrestler_title_history") # Pulls custom opponent names if you have this
-    
-    if champs.empty:
-        st.info("No championships found in the database.")
+    if title_reigns_df.empty:
+        st.info("No title reigns found in the database.")
     else:
-        for _, c in champs.iterrows():
-            title_id = c.get("id")
-            title_name = clean(c.get("title_name"), "Unknown Title")
-            current_champ_id = c.get("current_champion_id")
-            
-            # Find the active reign for this title
-            active_reign = reigns[(reigns["championship_id"] == title_id) & (reigns["status"] == "Active")]
-            
-            st.markdown(f"### {title_name}")
-            
-            if active_reign.empty or pd.isna(current_champ_id):
-                st.info("Champion not yet crowned.")
-            else:
-                reign = active_reign.iloc[0]
-                won_event = clean(reign.get("won_event"), "Unknown Event")
-                won_date = datefmt(reign.get("won_date"))
-                
-                # Calculate dynamically if active
-                days_held = reign_days(reign)
-                
-                # --- HYBRID DISPLAY LOGIC ---
-                champ_name = wrestler_name_by_id.get(str(current_champ_id), "Unknown Champion")
-                champ_subtitle = ""
-                
-                if title_id == 5: # Tag Team Title
-                    champ_name = "RASCALZ"
-                    champ_subtitle = '<div style="color:#9ca3af; font-size:0.85rem; margin-top:2px;">Dezmond Xavier, Zachary Wentz & Myron Reed</div>'
-                
-                # Current Champion Display
-                st.markdown(
-                    f'<div class="profile-card">'
-                    f'<div class="profile-name">👑 {esc(champ_name)}</div>'
-                    f'{champ_subtitle}'
-                    f'<div class="profile-sub">Won at {esc(won_event)} on {esc(won_date)} · <b>{esc(days_held)} Days Held</b></div>'
-                    f'</div>', 
-                    unsafe_allow_html=True
-                )
-                
-                                                # Defenses Dropdown
-                champ_defenses = defenses[defenses["reign_id"] == reign.get("id")]
-                with st.expander(f"🛡️ View Defenses ({len(champ_defenses)})"):
-                    if champ_defenses.empty:
-                        st.write("No defences recorded yet.")
-                    else:
-                        for _, d in champ_defenses.iterrows():
-                            # LOOKUP OPPONENT NAME
-                            opp_id = d.get("opponent_id")
-                            opp_name = wrestler_name_by_id.get(str(opp_id), "Unknown Opponent")
-                            
-                            # If you manually entered a team name in the DB, use that instead
-                            if "opponent_name" in d and not pd.isna(d.get("opponent_name")):
-                                opp_name = clean(d.get("opponent_name"))
+        # Team names come from the Teams / Factions tables (a champion group fully inside a team = that team).
+        group_sets = {}
+        for mdf, gdf, key, namecol in ((team_members, teams, "team_id", "team_name"), (faction_members, factions, "faction_id", "faction_name")):
+            if mdf.empty or gdf.empty or key not in mdf or "wrestler_id" not in mdf: continue
+            gname = {str(r["id"]): clean(r.get(namecol)) for _, r in gdf.iterrows()}
+            for _, m in mdf.iterrows():
+                if gname.get(str(m.get(key))): group_sets.setdefault(gname[str(m.get(key))], set()).add(str(m.get("wrestler_id")))
+        # Manual fixes for reigns the membership tables cannot resolve: (title id, champion id) -> (label, subtitle)
+        LABEL_OVERRIDES = {("5", "1"): ("THE DOGS", "Gabe Kidd & Clark Connors")}
 
-                            # Print the full line
-                            st.write(f"• vs. **{esc(opp_name)}** on **{clean(d.get('event_date'))}** at **{clean(d.get('event_name'))}** — {clean(d.get('match_time'))} mins — ⭐ {clean(d.get('star_rating'))}")
-            
-                        # History Dropdown
-            with st.expander("📜 View Full Title History"):
-                title_reigns = reigns[reigns["championship_id"] == title_id].sort_values("won_date")
-                if title_reigns.empty:
-                    st.write("No history recorded.")
-                else:
-                    for _, r in title_reigns.iterrows():
-                        r_champ = wrestler_name_by_id.get(str(r.get("champion_id")), "Unknown")
-                        
-                        # History Hybrid Display
-                        if title_id == 5:
-                            if r.get("champion_id") == 4: # Dezmond
-                                r_champ = "RASCALZ (Dezmond, Wentz, Myron)"
-                            elif r.get("champion_id") == 1: # Gabe Kidd for DOGS
-                                r_champ = "DOGS (Gabe Kidd & Clark Connors)"
-                                
-                        r_status = clean(r.get("status"), "Ended")
-                        r_won = datefmt(r.get("won_date"))
-                        r_lost = datefmt(r.get("lost_date")) if clean(r.get("lost_date")) else "Current"
-                        r_days = reign_days(r)
-                        
-                        st.markdown(f"**{esc(r_champ)}** ({r_won} - {r_lost}) — {r_days} Days — *{esc(r_status)}*")
-                        
-                        # SHOW DEFENSES IN HISTORY TOO
-                        hist_defenses = defenses[defenses["reign_id"] == r.get("id")]
-                        if not hist_defenses.empty:
-                            for _, hd in hist_defenses.iterrows():
-                                h_opp_id = hd.get("opponent_id")
-                                h_opp_name = wrestler_name_by_id.get(str(h_opp_id), "Unknown Opponent")
-                                if "opponent_name" in hd and not pd.isna(hd.get("opponent_name")):
-                                    h_opp_name = clean(hd.get("opponent_name"))
-                                
-                                st.caption(f"🛡️ Defended vs. {esc(h_opp_name)} at {clean(hd.get('event_name'))} — ⭐ {clean(hd.get('star_rating'))}")
-            
-            st.divider()
+        def reign_label(title_id, title_name, ids):
+            names = [wrestler_name_by_id.get(i, f"Wrestler #{i}") for i in ids]
+            team_title = bool(re.search(r"TAG|TRIOS", title_name.upper())) or len(ids) > 1
+            if not team_title: return names[0], ""
+            if len(ids) == 1 and (str(title_id), ids[0]) in LABEL_OVERRIDES: return LABEL_OVERRIDES[(str(title_id), ids[0])]
+            fits = sorted((len(v), k) for k, v in group_sets.items() if set(ids) <= v)
+            if fits and len(ids) > 1: return fits[0][1], " & ".join(names)
+            if fits and len(fits) == 1: return fits[0][1], f"Champion of record: {names[0]}"
+            return " & ".join(names), ""
+
+        def defense_line(d):
+            opp = wrestler_name_by_id.get(str(d.get("opponent_id")), "Unknown opponent")
+            if "opponent_name" in d and clean(d.get("opponent_name")): opp = clean(d.get("opponent_name"))
+            bits = [f"vs. **{esc(opp)}**", f"on **{datefmt(d.get('event_date'))}**", f"at **{esc(clean(d.get('event_name'), 'Unknown event'))}**"]
+            line = " ".join(bits)
+            if clean(d.get("match_time")): line += f" — {esc(clean(d.get('match_time')))} mins"
+            if clean(d.get("star_rating")): line += f" — ⭐ {esc(clean(d.get('star_rating')))}"
+            return line
+
+        def render_title(title_id, title_name):
+            st.markdown(f"### {title_name}")
+            groups = title_groups(title_id)
+            if not groups: st.info("No reigns recorded for this title."); return
+            cur = groups[-1]
+            if not cur["current"]:
+                st.info(f"Vacant since {datefmt(cur['lost'])}.")
+            else:
+                label, sub = reign_label(title_id, title_name, cur["ids"])
+                sub_html = f'<div style="color:#9ca3af;font-size:.85rem;margin-top:2px">{esc(sub)}</div>' if sub else ""
+                st.markdown(f'<div class="profile-card"><div class="profile-name">👑 {esc(label)}</div>{sub_html}'
+                            f'<div class="profile-sub">Won at {esc(cur["event"])} on {esc(datefmt(cur["won"]))} · <b>{cur["days"]} Days Held</b> · Reign #{len(groups)}</div></div>', unsafe_allow_html=True)
+                cur_def = title_defenses_for(cur)
+                with st.expander(f"🛡️ View Defenses ({len(cur_def)})"):
+                    if cur_def.empty: st.write("No defenses recorded yet.")
+                    for _, d in cur_def.iterrows(): st.write("• " + defense_line(d))
+            longest = max(groups, key=lambda g: g["days"])
+            total_def = sum(len(title_defenses_for(g)) for g in groups)
+            st.caption(f"{len(groups)} reign{'s' if len(groups) != 1 else ''} · {total_def} recorded defenses · Longest reign: {reign_label(title_id, title_name, longest['ids'])[0]} ({longest['days']} days)")
+            with st.expander(f"📜 View Full Title History ({len(groups)})"):
+                for k, gp in enumerate(reversed(groups)):
+                    label, _sub = reign_label(title_id, title_name, gp["ids"])
+                    end_txt = "Current" if gp["current"] else datefmt(gp["lost"])
+                    status = "Active" if gp["current"] else "Ended"
+                    st.markdown(f"**#{len(groups) - k} · {esc(label)}** ({datefmt(gp['won'])} – {end_txt}) — {gp['days']} Days — *{status}*")
+                    for _, d in title_defenses_for(gp).iterrows(): st.caption("🛡️ " + defense_line(d))
+
+        named = set()
+        if not champs.empty:
+            order = champs.assign(_b=champs.get("brand", pd.Series("", index=champs.index)).fillna("")).sort_values(["_b", "id"])
+            for _, c in order.iterrows():
+                named.add(str(c.get("id")))
+                render_title(c.get("id"), clean(c.get("title_name"), "Unknown Title"))
+                st.divider()
+        unnamed = [t for t in sorted(title_reigns_df["championship_id"].dropna().unique()) if str(t) not in named]
+        if unnamed:
+            st.caption(f"{len(unnamed)} title records with no name in the Championships table are hidden (ids {', '.join('#' + str(int(t)) for t in unnamed)}); they look like old duplicates. See Data Review.")
+            if st.checkbox("Show these unnamed title records"):
+                for t in unnamed:
+                    render_title(t, f"UNNAMED TITLE #{int(t)}")
+                    st.divider()
 elif page == "Teams & Factions":
     st.markdown("## Teams & Factions")
     st.caption("Tag Teams and Factions pulled directly from the CEW archive.")
@@ -578,11 +575,23 @@ elif page == "Data Review":
         if "rating" in matches: checks["Matches with no rating"] = matches[matches["rating"].isna()]
         if "finish" in matches: checks["Matches with no finish recorded"] = matches[matches["finish"].fillna("").astype(str).str.strip() == ""]
         if has_parts: checks["Participant rows pointing at missing matches"] = parts[~parts["match_id"].isin(matches["id"])]
+    if not title_reigns_df.empty:
+        stale, mismatch = [], []
+        for tid in sorted(title_reigns_df["championship_id"].dropna().unique()):
+            for gp in title_groups(tid):
+                who = " & ".join(wrestler_name_by_id.get(i, i) for i in gp["ids"])
+                if gp["inferred"]: stale.append({"title_id": int(tid), "champion": who, "won": gp["won"].date(), "implied_end": gp["lost"].date()})
+                elif not gp["current"] and gp["stored_days"] and abs(gp["stored_days"] - gp["days"]) > 1:
+                    mismatch.append({"title_id": int(tid), "champion": who, "won": gp["won"].date(), "lost": gp["lost"].date(), "stored_days": gp["stored_days"], "days_from_dates": gp["days"]})
+        checks["Reigns with no end date, ended by the next champion (fix lost_date/status)"] = pd.DataFrame(stale)
+        checks["Reigns whose stored days_held disagrees with their dates"] = pd.DataFrame(mismatch)
+        champ_ids = set(table(tables, "Championships")["id"].astype(str)) if not table(tables, "Championships").empty else set()
+        checks["Titles with reigns but no name in Championships"] = pd.DataFrame({"title_id": [int(t) for t in sorted(title_reigns_df["championship_id"].dropna().unique()) if str(t) not in champ_ids]})
     for label, frame in checks.items():
         with st.expander(f"{label} · {len(frame)}"):
             if frame.empty: st.success("None found.")
             else:
-                shown = [c for c in ["id", "match_id", "match_number", "event", "event_date", "match_card", "source_label"] if c in frame]
+                shown = [c for c in ["id", "match_id", "match_number", "event", "event_date", "match_card", "source_label"] if c in frame] or list(frame.columns)
                 st.dataframe(frame[shown], hide_index=True)
 
 elif page == "Match Importer":
